@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "ShieldScan",
+  "description": "AI-powered scam & phishing detection",
+  "version": "1.0.0",
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "ShieldScan",
+    "default_icon": {
+      "16": "icons/shieldscan-icon-16.png",
+      "48": "icons/shieldscan-icon-48.png",
+      "128": "icons/shieldscan-icon-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/shieldscan-icon-16.png",
+    "48": "icons/shieldscan-icon-48.png",
+    "128": "icons/shieldscan-icon-128.png"
+  },
+  "permissions": [
+    "activeTab",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://localhost/phishguard-backend/*"
+  ]
+}
