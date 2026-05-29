@@ -3,15 +3,29 @@ const API_BASE = (import.meta.env.VITE_API_URL || "http://localhost/phishguard-b
   ""
 );
 
+/** Set when GET /health.php succeeds — used to avoid false "backend offline" on scan errors */
+let backendReachable = false;
+
 function endpoint(path) {
   return `${API_BASE}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
-async function parseJsonResponse(res) {
+function isNetworkError(err) {
+  if (!(err instanceof TypeError)) return false;
+  const msg = err.message || "";
+  return (
+    msg === "Failed to fetch" ||
+    msg.includes("NetworkError") ||
+    msg.includes("Load failed") ||
+    msg.includes("Network request failed")
+  );
+}
+
+async function readResponseBody(res) {
   const responseText = await res.text();
 
   if (!responseText || responseText.trim() === "") {
-    throw new Error("Backend returned an empty response. Please check the backend.");
+    throw new Error("Backend returned an empty response.");
   }
 
   try {
@@ -24,33 +38,91 @@ async function parseJsonResponse(res) {
   }
 }
 
-function connectionError() {
+function mapNetworkError(action) {
+  if (backendReachable) {
+    return new Error(
+      `${action} failed due to a network or browser error. The API at ${API_BASE} is reachable (health check OK) — please retry.`
+    );
+  }
   return new Error(
-    `Connection failed. Make sure the PHP backend is running at ${API_BASE}`
+    `Cannot reach the API at ${API_BASE}. Confirm VITE_API_URL and that GET /health.php is online.`
   );
 }
 
 async function apiFetch(path, options = {}) {
   try {
     const res = await fetch(endpoint(path), options);
+    const data = await readResponseBody(res);
 
     if (!res.ok) {
-      let data;
-      try {
-        data = await parseJsonResponse(res);
-      } catch {
-        throw new Error(`HTTP ${res.status}: Server error`);
-      }
-      throw new Error(data.error || `HTTP ${res.status}: Request failed`);
+      throw new Error(data?.error || `HTTP ${res.status}: Request failed`);
     }
 
-    return parseJsonResponse(res);
+    return data;
   } catch (err) {
-    if (err.message.includes("Failed to fetch") || err.message.includes("NetworkError")) {
-      throw connectionError();
+    if (isNetworkError(err)) {
+      throw mapNetworkError(`Request to ${path}`);
     }
     throw err;
   }
+}
+
+/**
+ * Backend connectivity check — GET /health.php only (never probes scan.php).
+ * @returns {{ reachable: boolean, online: boolean, data: object|null, error: string|null }}
+ */
+export async function checkBackendConnection() {
+  try {
+    const res = await fetch(endpoint("/health.php"), {
+      method: "GET",
+      headers: { Accept: "application/json" },
+    });
+
+    const data = await readResponseBody(res);
+
+    if (!res.ok) {
+      backendReachable = false;
+      return {
+        reachable: false,
+        online: false,
+        data: null,
+        error: data?.error || `Health check failed (HTTP ${res.status})`,
+      };
+    }
+
+    backendReachable = true;
+    return {
+      reachable: true,
+      online: data?.status === "ok",
+      data,
+      error: null,
+    };
+  } catch (err) {
+    backendReachable = false;
+    if (isNetworkError(err)) {
+      return {
+        reachable: false,
+        online: false,
+        data: null,
+        error: `Cannot reach ${API_BASE}/health.php`,
+      };
+    }
+    return {
+      reachable: false,
+      online: false,
+      data: null,
+      error: err.message || "Health check failed",
+    };
+  }
+}
+
+/** GET /health.php — returns health payload when the backend is reachable */
+export async function fetchHealth() {
+  const result = await checkBackendConnection();
+  if (!result.reachable || !result.data) {
+    throw new Error(result.error || "Backend health check failed");
+  }
+  return result.data;
 }
 
 /** POST /scan.php — URL or message text scan */
@@ -62,7 +134,7 @@ export async function scanText(text, scanType = "url") {
   });
 }
 
-/** POST /scan.php — .msg file upload (unchanged) */
+/** POST /scan.php — .msg file upload */
 export async function scanFile(file) {
   try {
     const formData = new FormData();
@@ -73,38 +145,21 @@ export async function scanFile(file) {
       body: formData,
     });
 
-    const responseText = await res.text();
+    const data = await readResponseBody(res);
 
     if (!res.ok) {
-      try {
-        const errorData = JSON.parse(responseText);
-        if (errorData.error) throw new Error(errorData.error);
-      } catch (parseErr) {
-        if (parseErr.message && !parseErr.message.includes("JSON")) throw parseErr;
-      }
-      throw new Error(responseText || `HTTP ${res.status}: Server error`);
+      throw new Error(data?.error || `HTTP ${res.status}: Scan failed`);
     }
 
-    if (!responseText || responseText.trim() === "") {
-      throw new Error("Backend returned an empty response. Please check the backend.");
-    }
-
-    try {
-      return JSON.parse(responseText);
-    } catch {
-      console.error("Backend response (not JSON):", responseText);
-      throw new Error(
-        `Backend did not return valid JSON. Response: ${responseText.substring(0, 200)}`
-      );
-    }
+    return data;
   } catch (err) {
-    if (err.message.includes("Failed to fetch") || err.message.includes("NetworkError")) {
-      throw connectionError();
+    if (isNetworkError(err)) {
+      throw mapNetworkError("File scan");
     }
     if (
-      err.message.includes("UTF-8") ||
-      err.message.includes("encoding") ||
-      err.message.includes("Malformed")
+      err.message?.includes("UTF-8") ||
+      err.message?.includes("encoding") ||
+      err.message?.includes("Malformed")
     ) {
       throw new Error(
         "File encoding issue. The backend cannot process the .msg file. Please check backend encoding support."
@@ -114,20 +169,14 @@ export async function scanFile(file) {
   }
 }
 
-/** GET /health.php */
-export async function fetchHealth() {
-  const res = await fetch(endpoint("/health.php"));
-  return parseJsonResponse(res);
-}
-
 /** GET /history.php?limit=40 */
 export async function fetchHistory(limit = 40) {
-  return apiFetch(`/history.php?limit=${limit}`);
+  return apiFetch(`/history.php?limit=${limit}`, { method: "GET" });
 }
 
 /** GET /report.php?limit=N — recent community reports */
 export async function fetchReports(limit = 20) {
-  return apiFetch(`/report.php?limit=${limit}`);
+  return apiFetch(`/report.php?limit=${limit}`, { method: "GET" });
 }
 
 /** POST /report.php */
