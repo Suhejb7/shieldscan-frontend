@@ -1,83 +1,97 @@
-const API_BASE = (import.meta.env.VITE_API_URL || "http://localhost/phishguard-backend").replace(
-  /\/$/,
-  ""
-);
-
-/** Set when GET /health.php succeeds — used to avoid false "backend offline" on scan errors */
-let backendReachable = false;
-
-function endpoint(path) {
-  return `${API_BASE}${path.startsWith("/") ? path : `/${path}`}`;
+/**
+ * API base from Vite env — host only, no trailing slash, never fetch the root URL (403 on InfinityFree).
+ * Example: VITE_API_URL=https://shieldscan.infinityfree.me
+ */
+function getApiBase() {
+  const raw = (import.meta.env.VITE_API_URL || "http://localhost/phishguard-backend").trim();
+  let base = raw.replace(/\/+$/, "");
+  // Allow accidental full endpoint URLs in .env — strip back to host base
+  base = base.replace(/\/(health|scan|history|report)\.php$/i, "");
+  return base;
 }
 
+const API_BASE = getApiBase();
+
+/** Explicit PHP endpoints — never use the root domain for requests */
+export const ENDPOINTS = {
+  health: `${API_BASE}/health.php`,
+  scan: `${API_BASE}/scan.php`,
+  history: `${API_BASE}/history.php`,
+  report: `${API_BASE}/report.php`,
+};
+
+let backendReachable = false;
+
 function isNetworkError(err) {
-  if (!(err instanceof TypeError)) return false;
-  const msg = err.message || "";
   return (
-    msg === "Failed to fetch" ||
-    msg.includes("NetworkError") ||
-    msg.includes("Load failed") ||
-    msg.includes("Network request failed")
+    err instanceof TypeError &&
+    (/failed to fetch/i.test(err.message) ||
+      /networkerror/i.test(err.message) ||
+      /load failed/i.test(err.message) ||
+      /network request failed/i.test(err.message))
   );
+}
+
+function isHtmlResponse(text) {
+  const t = text.trim().toLowerCase();
+  return t.startsWith("<!doctype") || t.startsWith("<html");
 }
 
 async function readResponseBody(res) {
   const responseText = await res.text();
 
   if (!responseText || responseText.trim() === "") {
-    throw new Error("Backend returned an empty response.");
+    throw new Error("Empty response from server.");
+  }
+
+  if (isHtmlResponse(responseText)) {
+    throw new Error(
+      "Server returned HTML instead of JSON (often a hosting security page). Open the API URL directly in your browser, then retry."
+    );
   }
 
   try {
     return JSON.parse(responseText);
   } catch {
-    console.error("Backend response (not JSON):", responseText);
-    throw new Error(
-      `Backend did not return valid JSON. Response: ${responseText.substring(0, 200)}`
-    );
+    console.error("Non-JSON response:", responseText.slice(0, 300));
+    throw new Error(`Invalid JSON from server (HTTP ${res.status}).`);
   }
 }
 
-function mapNetworkError(action) {
+function networkErrorMessage(url, context) {
   if (backendReachable) {
-    return new Error(
-      `${action} failed due to a network or browser error. The API at ${API_BASE} is reachable (health check OK) — please retry.`
-    );
+    return `${context}: connection error while calling ${url}. Retry in a moment.`;
   }
-  return new Error(
-    `Cannot reach the API at ${API_BASE}. Confirm VITE_API_URL and that GET /health.php is online.`
-  );
+  return `${context}: unable to load ${url}. Check VITE_API_URL and your network.`;
 }
 
-async function apiFetch(path, options = {}) {
+async function requestJson(url, options = {}, context = "Request") {
   try {
-    const res = await fetch(endpoint(path), options);
+    const res = await fetch(url, options);
     const data = await readResponseBody(res);
 
     if (!res.ok) {
-      throw new Error(data?.error || `HTTP ${res.status}: Request failed`);
+      throw new Error(data?.error || `${context} failed (HTTP ${res.status}).`);
     }
 
     return data;
   } catch (err) {
     if (isNetworkError(err)) {
-      throw mapNetworkError(`Request to ${path}`);
+      throw new Error(networkErrorMessage(url, context));
     }
     throw err;
   }
 }
 
 /**
- * Backend connectivity check — GET /health.php only (never probes scan.php).
+ * Health check — GET health.php only (never GET the site root).
  * @returns {{ reachable: boolean, online: boolean, data: object|null, error: string|null }}
  */
 export async function checkBackendConnection() {
-  try {
-    const res = await fetch(endpoint("/health.php"), {
-      method: "GET",
-      headers: { Accept: "application/json" },
-    });
+  const url = ENDPOINTS.health;
 
+  try {
+    const res = await fetch(url, { method: "GET", mode: "cors" });
     const data = await readResponseBody(res);
 
     if (!res.ok) {
@@ -86,75 +100,69 @@ export async function checkBackendConnection() {
         reachable: false,
         online: false,
         data: null,
-        error: data?.error || `Health check failed (HTTP ${res.status})`,
+        error: data?.error || `Health check failed (HTTP ${res.status}).`,
       };
     }
 
-    backendReachable = true;
+    const online = data?.status === "ok";
+    backendReachable = online || res.ok;
+
     return {
       reachable: true,
-      online: data?.status === "ok",
+      online,
       data,
-      error: null,
+      error: online ? null : "Health endpoint responded but status is not ok.",
     };
   } catch (err) {
     backendReachable = false;
-    if (isNetworkError(err)) {
-      return {
-        reachable: false,
-        online: false,
-        data: null,
-        error: `Cannot reach ${API_BASE}/health.php`,
-      };
-    }
-    return {
-      reachable: false,
-      online: false,
-      data: null,
-      error: err.message || "Health check failed",
-    };
+    const message = isNetworkError(err)
+      ? networkErrorMessage(url, "Health check")
+      : err.message || "Health check failed.";
+    return { reachable: false, online: false, data: null, error: message };
   }
 }
 
-/** GET /health.php — returns health payload when the backend is reachable */
+/** GET /health.php */
 export async function fetchHealth() {
   const result = await checkBackendConnection();
   if (!result.reachable || !result.data) {
-    throw new Error(result.error || "Backend health check failed");
+    throw new Error(result.error || "Health check failed.");
   }
   return result.data;
 }
 
-/** POST /scan.php — URL or message text scan */
+/** POST /scan.php — URL or message */
 export async function scanText(text, scanType = "url") {
-  return apiFetch("/scan.php", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, scanType }),
-  });
+  return requestJson(
+    ENDPOINTS.scan,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, scanType }),
+    },
+    "Scan"
+  );
 }
 
-/** POST /scan.php — .msg file upload */
+/** POST /scan.php — .msg file */
 export async function scanFile(file) {
+  const url = ENDPOINTS.scan;
+
   try {
     const formData = new FormData();
     formData.append("file", file);
 
-    const res = await fetch(endpoint("/scan.php"), {
-      method: "POST",
-      body: formData,
-    });
-
+    const res = await fetch(url, { method: "POST", body: formData, mode: "cors" });
     const data = await readResponseBody(res);
 
     if (!res.ok) {
-      throw new Error(data?.error || `HTTP ${res.status}: Scan failed`);
+      throw new Error(data?.error || `Scan failed (HTTP ${res.status}).`);
     }
 
     return data;
   } catch (err) {
     if (isNetworkError(err)) {
-      throw mapNetworkError("File scan");
+      throw new Error(networkErrorMessage(url, "File scan"));
     }
     if (
       err.message?.includes("UTF-8") ||
@@ -162,30 +170,42 @@ export async function scanFile(file) {
       err.message?.includes("Malformed")
     ) {
       throw new Error(
-        "File encoding issue. The backend cannot process the .msg file. Please check backend encoding support."
+        "File encoding issue. The backend cannot process the .msg file."
       );
     }
     throw err;
   }
 }
 
-/** GET /history.php?limit=40 */
+/** GET /history.php */
 export async function fetchHistory(limit = 40) {
-  return apiFetch(`/history.php?limit=${limit}`, { method: "GET" });
+  return requestJson(
+    `${ENDPOINTS.history}?limit=${encodeURIComponent(limit)}`,
+    { method: "GET", mode: "cors" },
+    "History"
+  );
 }
 
-/** GET /report.php?limit=N — recent community reports */
+/** GET /report.php — list recent reports */
 export async function fetchReports(limit = 20) {
-  return apiFetch(`/report.php?limit=${limit}`, { method: "GET" });
+  return requestJson(
+    `${ENDPOINTS.report}?limit=${encodeURIComponent(limit)}`,
+    { method: "GET", mode: "cors" },
+    "Reports"
+  );
 }
 
-/** POST /report.php */
+/** POST /report.php — submit report */
 export async function submitReport({ type, content, description }) {
-  return apiFetch("/report.php", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ type, content, description }),
-  });
+  return requestJson(
+    ENDPOINTS.report,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type, content, description }),
+    },
+    "Report"
+  );
 }
 
 export { API_BASE };

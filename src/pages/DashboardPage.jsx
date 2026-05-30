@@ -35,8 +35,10 @@ export function DashboardPage({ health, onNavigate }) {
 
         if (histRes.status === "fulfilled" && histRes.value.success) {
           setScans(histRes.value.data?.scans || []);
+        } else if (histRes.status === "rejected") {
+          setError(histRes.reason?.message || "Could not load scan history.");
         } else {
-          setError("Could not load scan history.");
+          setError(histRes.value?.error || "Could not load scan history.");
         }
 
         if (repRes.status === "fulfilled" && repRes.value.success) {
